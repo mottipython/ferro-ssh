@@ -1,3 +1,4 @@
+use crate::storage;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
@@ -103,20 +104,20 @@ pub struct ToolboxStore {
     pub builtins: Vec<ToolboxCommand>,
     pub custom_commands: Vec<ToolboxCommand>,
     config_path: PathBuf,
-    load_failed: bool,
+    can_save: bool,
 }
 
 impl ToolboxStore {
     pub fn load() -> Self {
         let config_path = Self::get_config_path();
         let builtins = Self::default_builtins();
-        let (custom_commands, load_failed) = Self::load_custom_commands(&config_path);
+        let loaded = storage::load(&config_path);
 
         Self {
             builtins,
-            custom_commands,
+            can_save: loaded.is_ok(),
+            custom_commands: loaded.ok().flatten().unwrap_or_default(),
             config_path,
-            load_failed,
         }
     }
 
@@ -130,28 +131,9 @@ impl ToolboxStore {
         }
     }
 
-    fn load_custom_commands(path: &PathBuf) -> (Vec<ToolboxCommand>, bool) {
-        if !path.exists() {
-            return (Vec::new(), false);
-        }
-        match fs::read_to_string(path)
-            .ok()
-            .and_then(|data| serde_json::from_str::<Vec<ToolboxCommand>>(&data).ok())
-        {
-            Some(cmds) => (cmds, false),
-            None => (Vec::new(), true),
-        }
-    }
-
     pub fn save_custom_commands(&self) {
-        if self.load_failed {
-            return;
-        }
-        if let Ok(json) = serde_json::to_string_pretty(&self.custom_commands) {
-            let tmp = self.config_path.with_extension("json.tmp");
-            if fs::write(&tmp, json).is_ok() {
-                let _ = fs::rename(&tmp, &self.config_path);
-            }
+        if self.can_save {
+            let _ = storage::save(&self.config_path, &self.custom_commands);
         }
     }
 

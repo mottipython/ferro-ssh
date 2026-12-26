@@ -1,3 +1,4 @@
+use crate::storage;
 use directories::BaseDirs;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -63,7 +64,7 @@ impl Default for ConnectionProfile {
 pub struct ProfileStore {
     config_path: PathBuf,
     pub profiles: Vec<ConnectionProfile>,
-    pub load_error: Option<String>,
+    can_save: bool,
 }
 
 impl ProfileStore {
@@ -78,51 +79,19 @@ impl ProfileStore {
     }
 
     pub fn load_from_path(path: PathBuf) -> Self {
-        let mut load_error = None;
-        let profiles = if path.exists() {
-            match fs::read_to_string(&path) {
-                Ok(content) => match serde_json::from_str(&content) {
-                    Ok(parsed) => parsed,
-                    Err(e) => {
-                        load_error = Some(format!("Failed to parse {}: {}", path.display(), e));
-                        Self::default_profiles()
-                    }
-                },
-                Err(e) => {
-                    load_error = Some(format!("Failed to read {}: {}", path.display(), e));
-                    Self::default_profiles()
-                }
-            }
-        } else {
-            Self::default_profiles()
-        };
-
+        let loaded = storage::load(&path);
         Self {
             config_path: path,
-            profiles,
-            load_error,
+            can_save: loaded.is_ok(),
+            profiles: loaded.ok().flatten().unwrap_or_default(),
         }
     }
 
     pub fn save(&self) -> Result<(), std::io::Error> {
-        if let Some(err) = &self.load_error {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("Refusing to overwrite unreadable profiles: {}", err),
-            ));
+        if !self.can_save {
+            return Err(std::io::Error::other("profiles could not be read"));
         }
-        if let Some(parent) = self.config_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let json = serde_json::to_string_pretty(&self.profiles)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-        let tmp = self.config_path.with_extension("json.tmp");
-        fs::write(&tmp, json)?;
-        fs::rename(&tmp, &self.config_path)
-    }
-
-    fn default_profiles() -> Vec<ConnectionProfile> {
-        Vec::new()
+        storage::save(&self.config_path, &self.profiles)
     }
 
     pub fn add_or_update(&mut self, profile: ConnectionProfile) {
@@ -176,28 +145,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unreadable_profiles_are_not_overwritten_on_save() {
+    fn damaged_profiles_are_kept_and_new_ones_still_save() {
         let dir = std::env::temp_dir().join(format!("ferro_prof_{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("profiles.json");
-        let good = vec![ConnectionProfile {
-            id: "id0".into(),
-            name: "server0".into(),
-            ..Default::default()
-        }];
-        let json = serde_json::to_string_pretty(&good).unwrap();
-        fs::write(&path, &json[..json.len() - 1]).unwrap();
+        fs::write(&path, r#"[{"name": "server0""#).unwrap();
 
         let mut store = ProfileStore::load_from_path(path.clone());
-        assert!(store.load_error.is_some());
-        assert!(store.profiles.is_empty());
         store.add_or_update(ConnectionProfile {
             id: "new".into(),
             name: "new".into(),
             ..Default::default()
         });
-        let after = fs::read_to_string(&path).unwrap();
+
+        let kept = fs::read_to_string(dir.join("profiles.json.bad")).unwrap();
+        let reloaded = ProfileStore::load_from_path(path);
         let _ = fs::remove_dir_all(&dir);
-        assert!(after.contains("server0"));
+        assert!(kept.contains("server0"));
+        assert_eq!(reloaded.profiles.len(), 1);
     }
 }

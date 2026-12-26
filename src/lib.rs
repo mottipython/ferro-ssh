@@ -4,6 +4,7 @@ pub mod profiles;
 pub mod security;
 pub mod session;
 pub mod sftp;
+pub mod storage;
 pub mod terminal;
 pub mod theme;
 pub mod toolbox;

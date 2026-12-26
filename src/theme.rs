@@ -1,3 +1,4 @@
+use crate::storage;
 use eframe::egui::{self, Color32, Stroke};
 use serde::{Deserialize, Serialize};
 
@@ -118,23 +119,16 @@ impl AppSettings {
     }
 
     pub fn load() -> Self {
-        if let Some(path) = Self::file_path() {
-            if path.exists() {
-                match std::fs::read_to_string(&path)
-                    .ok()
-                    .and_then(|data| serde_json::from_str::<Self>(&data).ok())
-                {
-                    Some(settings) => return settings,
-                    None => {
-                        return Self {
-                            load_failed: true,
-                            ..Self::default()
-                        };
-                    }
-                }
-            }
+        let Some(path) = Self::file_path() else {
+            return Self::default();
+        };
+        match storage::load::<Self>(&path) {
+            Ok(settings) => settings.unwrap_or_default(),
+            Err(_) => Self {
+                load_failed: true,
+                ..Self::default()
+            },
         }
-        Self::default()
     }
 
     pub fn save(&self) {
@@ -142,15 +136,7 @@ impl AppSettings {
             return;
         }
         if let Some(path) = Self::file_path() {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if let Ok(json) = serde_json::to_string_pretty(self) {
-                let tmp = path.with_extension("json.tmp");
-                if std::fs::write(&tmp, json).is_ok() {
-                    let _ = std::fs::rename(&tmp, &path);
-                }
-            }
+            let _ = storage::save(&path, self);
         }
     }
 }
