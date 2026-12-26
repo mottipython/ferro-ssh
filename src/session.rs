@@ -210,6 +210,7 @@ impl SshSession {
 
     /// User answers fingerprint prompt
     pub fn answer_fingerprint(&mut self, accept_and_save: bool, accept_once: bool) {
+        self.raw_buffer_history.clear();
         if accept_and_save || accept_once {
             // Send "yes\n" to SSH process
             self.send_input(b"yes\n");
@@ -235,6 +236,7 @@ impl SshSession {
         self.send_input(&bytes);
         bytes.zeroize();
         self.active_prompt = None;
+        self.raw_buffer_history.clear();
     }
 
     /// Send raw bytes to the PTY
@@ -272,4 +274,43 @@ pub fn extract_key_type(text: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn password_prompt_appears_after_accepting_fingerprint() {
+        let (tx_to_gui, rx_bytes) = channel::<Vec<u8>>();
+        let (tx_write, rx_from_gui) = channel::<Vec<u8>>();
+        let mut s = SshSession {
+            id: "test".into(),
+            profile: ConnectionProfile::default(),
+            screen: TerminalScreen::new(80, 24),
+            status: SessionStatus::Connecting,
+            active_prompt: None,
+            pty_writer: None,
+            pty_master: None,
+            rx_bytes,
+            tx_write,
+            raw_buffer_history: String::new(),
+        };
+
+        tx_to_gui
+            .send(b"The authenticity of host 'h' can't be established.\nED25519 key fingerprint is SHA256:abc.\nAre you sure you want to continue connecting (yes/no/[fingerprint])? ".to_vec())
+            .unwrap();
+        s.update();
+        assert!(matches!(s.active_prompt, Some(PromptType::HostFingerprint { .. })));
+
+        s.answer_fingerprint(true, false);
+        assert_eq!(rx_from_gui.recv().unwrap(), b"yes\n");
+        assert!(s.active_prompt.is_none());
+
+        tx_to_gui
+            .send(b"Warning: Permanently added 'h' (ED25519) to the list of known hosts.\nu@h's password: ".to_vec())
+            .unwrap();
+        s.update();
+        assert!(matches!(s.active_prompt, Some(PromptType::Password { .. })));
+    }
 }
