@@ -114,34 +114,64 @@ impl SftpBrowser {
     }
 }
 
+fn extract_ls_entry(line: &str) -> Option<RemoteFileEntry> {
+    let mut iter = line.char_indices().peekable();
+    let mut tokens = [""; 8];
+    for slot in &mut tokens {
+        while let Some(&(_, c)) = iter.peek() {
+            if !c.is_whitespace() {
+                break;
+            }
+            iter.next();
+        }
+        let start = iter.peek()?.0;
+        let mut end = start;
+        while let Some(&(idx, c)) = iter.peek() {
+            if c.is_whitespace() {
+                break;
+            }
+            end = idx + c.len_utf8();
+            iter.next();
+        }
+        *slot = &line[start..end];
+    }
+
+    while let Some(&(_, c)) = iter.peek() {
+        if !c.is_whitespace() {
+            break;
+        }
+        iter.next();
+    }
+    let name_start = iter.peek()?.0;
+    let raw_name = &line[name_start..];
+    let perms = tokens[0];
+    let name = if perms.starts_with('l') {
+        raw_name.split_once(" -> ").map_or(raw_name, |(link, _)| link)
+    } else {
+        raw_name
+    };
+
+    if name.is_empty() || name == "." {
+        return None;
+    }
+
+    let is_dir = perms.starts_with('d');
+    let size: u64 = tokens[4].parse().unwrap_or(0);
+    let modified = format!("{} {} {}", tokens[5], tokens[6], tokens[7]);
+
+    Some(RemoteFileEntry {
+        name: name.to_string(),
+        is_dir,
+        size,
+        permissions: perms.to_string(),
+        modified,
+    })
+}
+
 /// Parses the output of non-interactive `ls -la` safely into structured entries.
 /// Resilient against malformed lines, irregular spacing, unicode filenames, and missing fields.
 pub fn parse_ls_output(stdout: &str) -> Vec<RemoteFileEntry> {
-    let mut entries = Vec::new();
-
-    for line in stdout.lines() {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        // Standard ls -la line: drwxr-xr-x 2 user group 4096 Oct 23 12:00 dirname
-        if parts.len() >= 9 {
-            let perms = parts[0];
-            let is_dir = perms.starts_with('d');
-            let size: u64 = parts[4].parse().unwrap_or(0);
-            let modified = format!("{} {} {}", parts[5], parts[6], parts[7]);
-            let name = parts[8..].join(" ");
-
-            if name == "." {
-                continue;
-            }
-
-            entries.push(RemoteFileEntry {
-                name,
-                is_dir,
-                size,
-                permissions: perms.to_string(),
-                modified,
-            });
-        }
-    }
+    let mut entries: Vec<RemoteFileEntry> = stdout.lines().filter_map(extract_ls_entry).collect();
 
     // Sort: directories strictly precede non-directories, with parent ".." first among dirs
     entries.sort_by(|a, b| {
@@ -170,4 +200,22 @@ pub fn parse_ls_output(stdout: &str) -> Vec<RemoteFileEntry> {
     });
 
     entries
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_ls_output_strips_symlink_targets_and_preserves_spaces() {
+        let ls = "\
+total 16
+drwxr-xr-x 2 user group 4096 Oct 23 12:00 ..
+-rw-r--r-- 1 user group  123 Oct 23 12:00 report  final.txt
+lrwxrwxrwx 1 user group   11 Oct 23 12:00 current -> releases/v2
+";
+        let entries = parse_ls_output(ls);
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["..", "current", "report  final.txt"]);
+    }
 }
