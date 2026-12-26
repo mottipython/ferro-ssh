@@ -304,14 +304,18 @@ impl Perform for TerminalScreen {
                         100..=107 => self.current_style.bg = Some(ansi_16_color(code - 100, true)),
                         // 256 / true color sequences
                         38 => {
-                            if let Some(c) = parse_extended_color(&mut iter) {
+                            if let Some(c) = parse_extended_color(param, &mut iter) {
                                 self.current_style.fg = c;
                             }
                         }
                         48 => {
-                            if let Some(c) = parse_extended_color(&mut iter) {
+                            if let Some(c) = parse_extended_color(param, &mut iter) {
                                 self.current_style.bg = Some(c);
                             }
+                        }
+                        // Underline color sequences (58) — consume extended parameters cleanly
+                        58 => {
+                            let _ = parse_extended_color(param, &mut iter);
                         }
                         _ => {}
                     }
@@ -425,7 +429,32 @@ pub fn render_terminal_ui(
     response
 }
 
-fn parse_extended_color<'a>(iter: &mut impl Iterator<Item = &'a [u16]>) -> Option<Color32> {
+fn parse_extended_color<'a>(
+    current: &[u16],
+    iter: &mut impl Iterator<Item = &'a [u16]>,
+) -> Option<Color32> {
+    if current.len() > 1 {
+        return match current.get(1).copied()? {
+            5 => {
+                let idx = *current.get(2)?;
+                Some(xterm_256_color(idx as u8))
+            }
+            2 if current.len() >= 6 => {
+                let r = current[3].min(255) as u8;
+                let g = current[4].min(255) as u8;
+                let b = current[5].min(255) as u8;
+                Some(Color32::from_rgb(r, g, b))
+            }
+            2 if current.len() == 5 => {
+                let r = current[2].min(255) as u8;
+                let g = current[3].min(255) as u8;
+                let b = current[4].min(255) as u8;
+                Some(Color32::from_rgb(r, g, b))
+            }
+            _ => None,
+        };
+    }
+
     let mode = iter.next()?.first().copied()?;
     match mode {
         5 => {
@@ -491,5 +520,29 @@ mod tests {
         assert_eq!(cell.c, 'A');
         assert_eq!(cell.style.fg, Color32::from_rgb(12, 34, 56));
         assert_eq!(cell.style.bg, Some(Color32::from_rgb(255, 128, 64)));
+    }
+
+    #[test]
+    fn colon_and_underline_sgr_sequences_parse_cleanly() {
+        let mut screen = TerminalScreen::new(20, 5);
+        screen.process_bytes(b"\x1b[38:2::1:2:3;1mA");
+        assert_eq!(screen.grid[0][0].style.fg, Color32::from_rgb(1, 2, 3));
+        assert!(screen.grid[0][0].style.bold);
+
+        let mut short = TerminalScreen::new(20, 5);
+        short.process_bytes(b"\x1b[38:2:1:2:3mA");
+        assert_eq!(short.grid[0][0].style.fg, Color32::from_rgb(1, 2, 3));
+
+        let mut indexed = TerminalScreen::new(20, 5);
+        indexed.process_bytes(b"\x1b[38:5:196;1mA");
+        assert_eq!(indexed.grid[0][0].style.fg, xterm_256_color(196));
+        assert!(indexed.grid[0][0].style.bold);
+
+        let mut ul = TerminalScreen::new(20, 5);
+        let default_fg = CellStyle::default().fg;
+        ul.process_bytes(b"\x1b[58;2;1;4;31mA");
+        assert_eq!(ul.grid[0][0].style.fg, default_fg);
+        assert!(!ul.grid[0][0].style.bold);
+        assert!(!ul.grid[0][0].style.underline);
     }
 }

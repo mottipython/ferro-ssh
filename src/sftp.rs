@@ -78,7 +78,7 @@ impl SftpBrowser {
     /// Download remote file to local destination using scp
     pub fn download_file(&self, remote_file: &str, local_dest: &Path) -> Result<(), String> {
         let full_remote = format!("{}/{}", self.current_path.trim_end_matches('/'), remote_file);
-        let remote_spec = format!("{}@{}:{}", self.username, self.host, full_remote);
+        let remote_spec = scp_remote_target(&self.username, &self.host, &full_remote);
 
         let mut cmd = Command::new("scp");
         cmd.arg("-P").arg(self.port.to_string());
@@ -97,7 +97,7 @@ impl SftpBrowser {
     /// Upload local file to remote destination using scp
     pub fn upload_file(&self, local_src: &Path, remote_dest_name: &str) -> Result<(), String> {
         let full_remote = format!("{}/{}", self.current_path.trim_end_matches('/'), remote_dest_name);
-        let remote_spec = format!("{}@{}:{}", self.username, self.host, full_remote);
+        let remote_spec = scp_remote_target(&self.username, &self.host, &full_remote);
 
         let mut cmd = Command::new("scp");
         cmd.arg("-P").arg(self.port.to_string());
@@ -114,64 +114,168 @@ impl SftpBrowser {
     }
 }
 
-fn extract_ls_entry(line: &str) -> Option<RemoteFileEntry> {
-    let mut iter = line.char_indices().peekable();
-    let mut tokens = [""; 8];
-    for slot in &mut tokens {
-        while let Some(&(_, c)) = iter.peek() {
-            if !c.is_whitespace() {
-                break;
+fn scp_remote_target(username: &str, host: &str, remote_path: &str) -> String {
+    let host_part = if host.contains(':') && !host.starts_with('[') {
+        format!("[{}]", host)
+    } else {
+        host.to_string()
+    };
+    format!("{}@{}:{}", username, host_part, remote_path)
+}
+
+fn is_month_abbrev(s: &str) -> bool {
+    matches!(
+        s,
+        "Jan" | "Feb" | "Mar" | "Apr" | "May" | "Jun" | "Jul" | "Aug" | "Sep" | "Oct" | "Nov" | "Dec"
+    )
+}
+
+fn is_day_token(s: &str) -> bool {
+    (1..=2).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_time_or_year_token(s: &str) -> bool {
+    (s.len() == 5 && s.as_bytes()[2] == b':' && s[..2].bytes().all(|b| b.is_ascii_digit()) && s[3..].bytes().all(|b| b.is_ascii_digit()))
+        || (s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_iso_date_token(s: &str) -> bool {
+    s.len() == 10
+        && s.as_bytes()[4] == b'-'
+        && s.as_bytes()[7] == b'-'
+        && s[..4].bytes().all(|b| b.is_ascii_digit())
+        && s[5..7].bytes().all(|b| b.is_ascii_digit())
+        && s[8..].bytes().all(|b| b.is_ascii_digit())
+}
+
+struct ParsedLsLine {
+    entry: RemoteFileEntry,
+    symlink_target: Option<String>,
+}
+
+fn extract_ls_entry(line: &str) -> Option<ParsedLsLine> {
+    let mut spans: Vec<(usize, usize, &str)> = Vec::new();
+    let mut in_tok = false;
+    let mut tok_start = 0;
+    for (idx, c) in line.char_indices() {
+        if c.is_whitespace() {
+            if in_tok {
+                spans.push((tok_start, idx, &line[tok_start..idx]));
+                in_tok = false;
             }
-            iter.next();
+        } else if !in_tok {
+            tok_start = idx;
+            in_tok = true;
         }
-        let start = iter.peek()?.0;
-        let mut end = start;
-        while let Some(&(idx, c)) = iter.peek() {
-            if c.is_whitespace() {
-                break;
-            }
-            end = idx + c.len_utf8();
-            iter.next();
-        }
-        *slot = &line[start..end];
+    }
+    if in_tok {
+        spans.push((tok_start, line.len(), &line[tok_start..]));
     }
 
-    while let Some(&(_, c)) = iter.peek() {
-        if !c.is_whitespace() {
+    let perms = spans.first()?.2;
+    let first_ch = perms.chars().next()?;
+    if perms.len() < 10 || !matches!(first_ch, '-' | 'd' | 'l' | 'c' | 'b' | 'p' | 's') {
+        return None;
+    }
+
+    // Locate the timestamp starting after permissions + link + owner/group (+ optional space in group).
+    let mut date_idx = None;
+    let mut date_end_tok = 0usize;
+    for i in 4..spans.len() {
+        if i + 2 < spans.len()
+            && is_month_abbrev(spans[i].2)
+            && is_day_token(spans[i + 1].2)
+            && is_time_or_year_token(spans[i + 2].2)
+        {
+            date_idx = Some(i);
+            date_end_tok = i + 2;
             break;
         }
-        iter.next();
+        if i + 1 < spans.len()
+            && is_iso_date_token(spans[i].2)
+            && spans[i + 1].2.contains(':')
+        {
+            date_idx = Some(i);
+            date_end_tok = i + 1;
+            break;
+        }
     }
-    let name_start = iter.peek()?.0;
-    let raw_name = &line[name_start..];
-    let perms = tokens[0];
-    let name = if perms.starts_with('l') {
-        raw_name.split_once(" -> ").map_or(raw_name, |(link, _)| link)
+
+    let date_start = date_idx?;
+    let time_end_byte = spans[date_end_tok].1;
+    // Consume only the single separator space between timestamp and filename so leading spaces survive.
+    let name_start = if line.as_bytes().get(time_end_byte) == Some(&b' ') {
+        time_end_byte + 1
     } else {
-        raw_name
+        return None;
+    };
+    if name_start >= line.len() {
+        return None;
+    }
+
+    let raw_name = &line[name_start..];
+    let (name, symlink_target) = if perms.starts_with('l') {
+        match raw_name.split_once(" -> ") {
+            Some((link, target)) => (link, Some(target.to_string())),
+            None => (raw_name, None),
+        }
+    } else {
+        (raw_name, None)
     };
 
     if name.is_empty() || name == "." {
         return None;
     }
 
-    let is_dir = perms.starts_with('d');
-    let size: u64 = tokens[4].parse().unwrap_or(0);
-    let modified = format!("{} {} {}", tokens[5], tokens[6], tokens[7]);
+    let size_tok = spans[date_start - 1].2;
+    let is_device = perms.starts_with('c') || perms.starts_with('b');
+    let size: u64 = if is_device && date_start >= 2 && spans[date_start - 2].2.ends_with(',') {
+        0
+    } else {
+        size_tok.parse().unwrap_or(0)
+    };
 
-    Some(RemoteFileEntry {
-        name: name.to_string(),
-        is_dir,
-        size,
-        permissions: perms.to_string(),
-        modified,
+    let modified = if date_end_tok == date_start + 2 {
+        format!("{} {} {}", spans[date_start].2, spans[date_start + 1].2, spans[date_start + 2].2)
+    } else {
+        format!("{} {}", spans[date_start].2, spans[date_start + 1].2)
+    };
+
+    let is_dir = perms.starts_with('d')
+        || symlink_target
+            .as_deref()
+            .is_some_and(|t| t.ends_with('/'));
+
+    Some(ParsedLsLine {
+        entry: RemoteFileEntry {
+            name: name.to_string(),
+            is_dir,
+            size,
+            permissions: perms.to_string(),
+            modified,
+        },
+        symlink_target,
     })
 }
 
 /// Parses the output of non-interactive `ls -la` safely into structured entries.
 /// Resilient against malformed lines, irregular spacing, unicode filenames, and missing fields.
 pub fn parse_ls_output(stdout: &str) -> Vec<RemoteFileEntry> {
-    let mut entries: Vec<RemoteFileEntry> = stdout.lines().filter_map(extract_ls_entry).collect();
+    let mut parsed: Vec<ParsedLsLine> = stdout.lines().filter_map(extract_ls_entry).collect();
+    let dir_names: std::collections::HashSet<String> = parsed
+        .iter()
+        .filter(|p| p.entry.is_dir)
+        .map(|p| p.entry.name.clone())
+        .collect();
+    for item in &mut parsed {
+        if let Some(target) = item.symlink_target.as_deref() {
+            let trimmed = target.trim_end_matches('/');
+            if dir_names.contains(trimmed) {
+                item.entry.is_dir = true;
+            }
+        }
+    }
+    let mut entries: Vec<RemoteFileEntry> = parsed.into_iter().map(|p| p.entry).collect();
 
     // Sort: directories strictly precede non-directories, with parent ".." first among dirs
     entries.sort_by(|a, b| {
@@ -217,5 +321,32 @@ lrwxrwxrwx 1 user group   11 Oct 23 12:00 current -> releases/v2
         let entries = parse_ls_output(ls);
         let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, vec!["..", "current", "report  final.txt"]);
+    }
+
+    #[test]
+    fn parse_ls_output_handles_devices_groups_with_spaces_leading_spaces_and_dir_links() {
+        let ls = "\
+-rw-r--r-- 1 u g 5 Oct 23 12:00  leading.txt
+crw-rw-rw- 1 root root 1, 3 Oct 23 12:00 null
+-rw-r--r-- 1 u domain users 5 Oct 23 12:00 ad.txt
+lrwxrwxrwx 1 u g 5 Oct 23 12:00 a -> b -> target
+drwxr-xr-x 1 u g 5 Oct 23 12:00 dir
+lrwxrwxrwx 1 u g 5 Oct 23 12:00 linkdir -> dir
+";
+        let entries = parse_ls_output(ls);
+        let find = |n: &str| entries.iter().find(|e| e.name == n).unwrap();
+        assert_eq!(find(" leading.txt").size, 5);
+        assert_eq!(find("null").size, 0);
+        assert_eq!(find("ad.txt").size, 5);
+        assert!(!find("a").is_dir);
+        assert!(find("dir").is_dir);
+        assert!(find("linkdir").is_dir);
+    }
+
+    #[test]
+    fn scp_remote_target_brackets_ipv6() {
+        assert_eq!(scp_remote_target("u", "::1", "/tmp/a"), "u@[::1]:/tmp/a");
+        assert_eq!(scp_remote_target("u", "[::1]", "/tmp/a"), "u@[::1]:/tmp/a");
+        assert_eq!(scp_remote_target("u", "127.0.0.1", "/tmp/a"), "u@127.0.0.1:/tmp/a");
     }
 }
