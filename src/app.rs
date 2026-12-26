@@ -208,7 +208,10 @@ pub fn parse_quick_connect_str(input: &str) -> (String, String, u16) {
         } else {
             (remainder.to_string(), 22)
         }
-    } else if let Some((h, p)) = remainder.split_once(':') {
+    } else if let Some((h, p)) = remainder
+        .split_once(':')
+        .filter(|_| remainder.matches(':').count() == 1)
+    {
         let h = h.trim();
         let p = p.trim().parse::<u16>().unwrap_or(22);
         (h.to_string(), p)
@@ -1208,5 +1211,22 @@ fn handle_key_event(session: &mut SshSession, key: Key, modifiers: Modifiers) {
         Key::Tab => session.send_input(b"\t"),
         Key::Escape => session.send_input(b"\x1b"),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quick_connect_handles_unbracketed_ipv6() {
+        assert_eq!(
+            parse_quick_connect_str("::1"),
+            ("root".to_string(), "::1".to_string(), 22)
+        );
+        assert_eq!(
+            parse_quick_connect_str("admin@2001:db8::1"),
+            ("admin".to_string(), "2001:db8::1".to_string(), 22)
+        );
     }
 }
