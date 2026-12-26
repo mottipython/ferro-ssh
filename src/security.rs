@@ -154,10 +154,10 @@ impl KnownHostsManager {
             let entry_key_type = parts[1];
             let entry_pubkey = parts[2];
 
-            // Match host pattern (either exact or comma-separated list)
-            let matches_host = host_part.split(',').any(|pattern| {
-                pattern == target_pattern || pattern == host
-            });
+            // Match host pattern (exact port pattern, case-insensitive, or comma-separated list)
+            let matches_host = host_part
+                .split(',')
+                .any(|pattern| pattern.eq_ignore_ascii_case(&target_pattern));
 
             if matches_host && entry_key_type == key_type {
                 found_host = true;
@@ -258,5 +258,33 @@ mod tests {
     fn test_host_pattern_formatting() {
         assert_eq!(KnownHostsManager::format_host_pattern("example.com", 22), "example.com");
         assert_eq!(KnownHostsManager::format_host_pattern("example.com", 2222), "[example.com]:2222");
+    }
+
+    #[test]
+    fn check_host_key_enforces_port_isolation_and_case_insensitivity() {
+        let dir = std::env::temp_dir().join(format!("ferro_ssh_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let kh_path = dir.join("known_hosts");
+
+        let key_22 = "AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyPort22";
+        let key_2222 = "AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyPort2222";
+        fs::write(&kh_path, format!("example.com ssh-ed25519 {}\n", key_22)).unwrap();
+
+        let km = KnownHostsManager::new(Some(kh_path.clone()));
+        assert_eq!(
+            km.check_host_key("EXAMPLE.COM", 22, "ssh-ed25519", key_22),
+            HostKeyStatus::Trusted
+        );
+        assert!(matches!(
+            km.check_host_key("example.com", 2222, "ssh-ed25519", key_2222),
+            HostKeyStatus::Unknown { .. }
+        ));
+        assert!(matches!(
+            km.check_host_key("example.com", 2222, "ssh-ed25519", key_22),
+            HostKeyStatus::Unknown { .. }
+        ));
+
+        let _ = fs::remove_file(&kh_path);
+        let _ = fs::remove_dir(&dir);
     }
 }

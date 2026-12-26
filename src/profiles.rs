@@ -1,6 +1,6 @@
+use crate::storage;
 use directories::BaseDirs;
 use serde::{Deserialize, Serialize};
-use std::fs;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +63,7 @@ impl Default for ConnectionProfile {
 pub struct ProfileStore {
     config_path: PathBuf,
     pub profiles: Vec<ConnectionProfile>,
+    can_save: bool,
 }
 
 impl ProfileStore {
@@ -73,33 +74,23 @@ impl ProfileStore {
     }
 
     pub fn load() -> Self {
-        let path = Self::config_file_path();
-        let profiles = if path.exists() {
-            match fs::read_to_string(&path) {
-                Ok(content) => serde_json::from_str(&content).unwrap_or_else(|_| Self::default_profiles()),
-                Err(_) => Self::default_profiles(),
-            }
-        } else {
-            Self::default_profiles()
-        };
+        Self::load_from_path(Self::config_file_path())
+    }
 
+    pub fn load_from_path(path: PathBuf) -> Self {
+        let loaded = storage::load(&path);
         Self {
             config_path: path,
-            profiles,
+            can_save: loaded.is_ok(),
+            profiles: loaded.ok().flatten().unwrap_or_default(),
         }
     }
 
     pub fn save(&self) -> Result<(), std::io::Error> {
-        if let Some(parent) = self.config_path.parent() {
-            fs::create_dir_all(parent)?;
+        if !self.can_save {
+            return Err(std::io::Error::other("profiles could not be read"));
         }
-        let json = serde_json::to_string_pretty(&self.profiles)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-        fs::write(&self.config_path, json)
-    }
-
-    fn default_profiles() -> Vec<ConnectionProfile> {
-        Vec::new()
+        storage::save(&self.config_path, &self.profiles)
     }
 
     pub fn add_or_update(&mut self, profile: ConnectionProfile) {
@@ -146,4 +137,31 @@ fn uuid_simple() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
     format!("{:x}", now)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn damaged_profiles_are_kept_and_new_ones_still_save() {
+        let dir = std::env::temp_dir().join(format!("ferro_prof_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("profiles.json");
+        fs::write(&path, r#"[{"name": "server0""#).unwrap();
+
+        let mut store = ProfileStore::load_from_path(path.clone());
+        store.add_or_update(ConnectionProfile {
+            id: "new".into(),
+            name: "new".into(),
+            ..Default::default()
+        });
+
+        let kept = fs::read_to_string(dir.join("profiles.json.bad")).unwrap();
+        let reloaded = ProfileStore::load_from_path(path);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(kept.contains("server0"));
+        assert_eq!(reloaded.profiles.len(), 1);
+    }
 }

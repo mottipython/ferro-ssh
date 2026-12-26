@@ -208,7 +208,10 @@ pub fn parse_quick_connect_str(input: &str) -> (String, String, u16) {
         } else {
             (remainder.to_string(), 22)
         }
-    } else if let Some((h, p)) = remainder.split_once(':') {
+    } else if let Some((h, p)) = remainder
+        .split_once(':')
+        .filter(|_| remainder.matches(':').count() == 1)
+    {
         let h = h.trim();
         let p = p.trim().parse::<u16>().unwrap_or(22);
         (h.to_string(), p)
@@ -668,13 +671,14 @@ impl FerroSshApp {
 
         let session = &self.sessions[self.active_session_idx];
 
-        if self.sftp_browser.is_none() {
+        if !self.sftp_browser.as_ref().is_some_and(|b| b.belongs_to(session)) {
             let mut browser = SftpBrowser::new(
                 session.profile.host.clone(),
                 session.profile.port,
                 session.profile.username.clone(),
+                session.known_hosts_path(),
             );
-            let _ = browser.refresh_directory();
+            browser.refresh();
             self.sftp_browser = Some(browser);
         }
 
@@ -684,18 +688,23 @@ impl FerroSshApp {
                 ui.text_edit_singleline(&mut browser.current_path);
 
                 if ui.button("🔄 Refresh").clicked() {
-                    let _ = browser.refresh_directory();
+                    browser.refresh();
                 }
 
                 if ui.button("⬆ Upload File...").clicked() {
                     if let Some(file) = rfd::FileDialog::new().pick_file() {
                         if let Some(name) = file.file_name().and_then(|n| n.to_str()) {
-                            let _ = browser.upload_file(&file, name);
-                            let _ = browser.refresh_directory();
+                            let sent = browser.upload_file(&file, name);
+                            browser.refresh();
+                            browser.report(&format!("Upload of {name}"), sent);
                         }
                     }
                 }
             });
+
+            if let Some(message) = &browser.status_message {
+                ui.label(message);
+            }
 
             ui.separator();
 
@@ -750,7 +759,8 @@ impl FerroSshApp {
                         }
                         if let Some(file_name) = download_target {
                             if let Some(dest) = rfd::FileDialog::new().set_file_name(&file_name).save_file() {
-                                let _ = browser.download_file(&file_name, &dest);
+                                let got = browser.download_file(&file_name, &dest);
+                                browser.report(&format!("Download of {file_name}"), got);
                             }
                         }
                     });
@@ -1208,5 +1218,22 @@ fn handle_key_event(session: &mut SshSession, key: Key, modifiers: Modifiers) {
         Key::Tab => session.send_input(b"\t"),
         Key::Escape => session.send_input(b"\x1b"),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quick_connect_handles_unbracketed_ipv6() {
+        assert_eq!(
+            parse_quick_connect_str("::1"),
+            ("root".to_string(), "::1".to_string(), 22)
+        );
+        assert_eq!(
+            parse_quick_connect_str("admin@2001:db8::1"),
+            ("admin".to_string(), "2001:db8::1".to_string(), 22)
+        );
     }
 }

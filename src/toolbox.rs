@@ -1,3 +1,4 @@
+use crate::storage;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
@@ -103,17 +104,19 @@ pub struct ToolboxStore {
     pub builtins: Vec<ToolboxCommand>,
     pub custom_commands: Vec<ToolboxCommand>,
     config_path: PathBuf,
+    can_save: bool,
 }
 
 impl ToolboxStore {
     pub fn load() -> Self {
         let config_path = Self::get_config_path();
         let builtins = Self::default_builtins();
-        let custom_commands = Self::load_custom_commands(&config_path);
+        let loaded = storage::load(&config_path);
 
         Self {
             builtins,
-            custom_commands,
+            can_save: loaded.is_ok(),
+            custom_commands: loaded.ok().flatten().unwrap_or_default(),
             config_path,
         }
     }
@@ -128,18 +131,9 @@ impl ToolboxStore {
         }
     }
 
-    fn load_custom_commands(path: &PathBuf) -> Vec<ToolboxCommand> {
-        if let Ok(data) = fs::read_to_string(path) {
-            if let Ok(cmds) = serde_json::from_str::<Vec<ToolboxCommand>>(&data) {
-                return cmds;
-            }
-        }
-        Vec::new()
-    }
-
     pub fn save_custom_commands(&self) {
-        if let Ok(json) = serde_json::to_string_pretty(&self.custom_commands) {
-            let _ = fs::write(&self.config_path, json);
+        if self.can_save {
+            let _ = storage::save(&self.config_path, &self.custom_commands);
         }
     }
 

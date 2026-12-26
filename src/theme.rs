@@ -1,3 +1,4 @@
+use crate::storage;
 use eframe::egui::{self, Color32, Stroke};
 use serde::{Deserialize, Serialize};
 
@@ -93,10 +94,12 @@ pub fn build_light_visuals() -> egui::Visuals {
 }
 
 /// Persistent user settings covering theme preference and terminal font size
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
     pub theme_mode: ThemeMode,
     pub terminal_font_size: f32,
+    #[serde(skip)]
+    load_failed: bool,
 }
 
 impl Default for AppSettings {
@@ -104,6 +107,7 @@ impl Default for AppSettings {
         Self {
             theme_mode: ThemeMode::System,
             terminal_font_size: 13.0,
+            load_failed: false,
         }
     }
 }
@@ -115,26 +119,24 @@ impl AppSettings {
     }
 
     pub fn load() -> Self {
-        if let Some(path) = Self::file_path() {
-            if path.exists() {
-                if let Ok(data) = std::fs::read_to_string(&path) {
-                    if let Ok(settings) = serde_json::from_str(&data) {
-                        return settings;
-                    }
-                }
-            }
+        let Some(path) = Self::file_path() else {
+            return Self::default();
+        };
+        match storage::load::<Self>(&path) {
+            Ok(settings) => settings.unwrap_or_default(),
+            Err(_) => Self {
+                load_failed: true,
+                ..Self::default()
+            },
         }
-        Self::default()
     }
 
     pub fn save(&self) {
+        if self.load_failed {
+            return;
+        }
         if let Some(path) = Self::file_path() {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if let Ok(json) = serde_json::to_string_pretty(self) {
-                let _ = std::fs::write(&path, json);
-            }
+            let _ = storage::save(&path, self);
         }
     }
 }

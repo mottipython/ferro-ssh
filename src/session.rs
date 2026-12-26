@@ -2,7 +2,9 @@ use crate::profiles::ConnectionProfile;
 use crate::security::{KnownHostsManager, SecureSecret};
 use crate::terminal::TerminalScreen;
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread;
 use zeroize::Zeroize;
@@ -40,11 +42,59 @@ pub struct SshSession {
     rx_bytes: Receiver<Vec<u8>>,
     tx_write: Sender<Vec<u8>>,
     raw_buffer_history: String,
+    session_kh_path: Option<PathBuf>,
+    session_kh_seed_len: usize,
+    user_known_hosts_path: PathBuf,
+    pending_save_known_host: bool,
+}
+
+fn create_ephemeral_known_hosts(source: &Path, id: &str) -> Result<(PathBuf, usize), String> {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let safe_id: String = id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let temp_path = std::env::temp_dir().join(format!("ferro-ssh-kh-{}-{}-{}.tmp", std::process::id(), safe_id, ts));
+    let mut seed = if source.exists() {
+        fs::read(source).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if !seed.is_empty() && !seed.ends_with(b"\n") {
+        seed.push(b'\n');
+    }
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&temp_path)
+        .map_err(|e| format!("Failed to create temporary known_hosts: {}", e))?;
+    file.write_all(&seed)
+        .map_err(|e| format!("Failed to seed temporary known_hosts: {}", e))?;
+    Ok((temp_path, seed.len()))
 }
 
 #[allow(dead_code)]
 impl SshSession {
     pub fn new(profile: ConnectionProfile, cols: u16, rows: u16) -> Result<Self, String> {
+        Self::new_with_known_hosts(profile, cols, rows, KnownHostsManager::default_path())
+    }
+
+    pub fn new_with_known_hosts(
+        profile: ConnectionProfile,
+        cols: u16,
+        rows: u16,
+        user_known_hosts_path: PathBuf,
+    ) -> Result<Self, String> {
+        let (temp_kh_path, seed_len) =
+            create_ephemeral_known_hosts(&user_known_hosts_path, &profile.id)?;
         let pty_system = native_pty_system();
         let pty_pair = pty_system
             .openpty(PtySize {
@@ -59,6 +109,10 @@ impl SshSession {
         let mut cmd = CommandBuilder::new("ssh");
         cmd.arg("-p");
         cmd.arg(profile.port.to_string());
+        // Isolate host-key writes in a per-session known_hosts file so "Accept Once"
+        // never permanently modifies the user's ~/.ssh/known_hosts.
+        cmd.arg("-o");
+        cmd.arg(format!("UserKnownHostsFile={}", temp_kh_path.display()));
 
         // Identity key if specified
         if let Some(key_path) = &profile.key_path {
@@ -139,12 +193,47 @@ impl SshSession {
             rx_bytes,
             tx_write,
             raw_buffer_history: String::new(),
+            session_kh_path: Some(temp_kh_path),
+            session_kh_seed_len: seed_len,
+            user_known_hosts_path,
+            pending_save_known_host: false,
         })
+    }
+
+    pub fn known_hosts_path(&self) -> Option<PathBuf> {
+        self.session_kh_path.clone()
+    }
+
+    fn sync_accepted_known_host(&mut self) {
+        if !self.pending_save_known_host {
+            return;
+        }
+        let Some(ref temp_path) = self.session_kh_path else {
+            self.pending_save_known_host = false;
+            return;
+        };
+        let Ok(bytes) = fs::read(temp_path) else {
+            return;
+        };
+        if bytes.len() <= self.session_kh_seed_len {
+            return;
+        }
+        let added = String::from_utf8_lossy(&bytes[self.session_kh_seed_len..]);
+        let trimmed = added.trim();
+        if !trimmed.is_empty()
+            && KnownHostsManager::new(Some(self.user_known_hosts_path.clone()))
+                .add_known_host(trimmed)
+                .is_ok()
+        {
+            self.pending_save_known_host = false;
+            self.session_kh_seed_len = bytes.len();
+        }
     }
 
     /// Pumps incoming bytes from background reader into the terminal screen
     /// and scans for password or host fingerprint confirmation prompts.
     pub fn update(&mut self) {
+        self.sync_accepted_known_host();
         let mut new_text = String::new();
         while let Ok(bytes) = self.rx_bytes.try_recv() {
             self.screen.process_bytes(&bytes);
@@ -210,18 +299,15 @@ impl SshSession {
 
     /// User answers fingerprint prompt
     pub fn answer_fingerprint(&mut self, accept_and_save: bool, accept_once: bool) {
+        self.raw_buffer_history.clear();
         if accept_and_save || accept_once {
-            // Send "yes\n" to SSH process
+            self.pending_save_known_host = accept_and_save;
+            // Send "yes\n" to SSH process; only "Accept & Save" syncs into ~/.ssh/known_hosts.
             self.send_input(b"yes\n");
             self.active_prompt = None;
-
-            if accept_and_save {
-                // Also persist to known_hosts if we have raw info
-                let _km = KnownHostsManager::new(None);
-                // Note: OpenSSH will also write to known_hosts automatically when "yes" is confirmed
-            }
         } else {
             // Reject: send "no\n"
+            self.pending_save_known_host = false;
             self.send_input(b"no\n");
             self.active_prompt = None;
             self.status = SessionStatus::Disconnected("Host key rejected by user".to_string());
@@ -235,6 +321,7 @@ impl SshSession {
         self.send_input(&bytes);
         bytes.zeroize();
         self.active_prompt = None;
+        self.raw_buffer_history.clear();
     }
 
     /// Send raw bytes to the PTY
@@ -272,4 +359,129 @@ pub fn extract_key_type(text: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn password_prompt_appears_after_accepting_fingerprint() {
+        let (tx_to_gui, rx_bytes) = channel::<Vec<u8>>();
+        let (tx_write, rx_from_gui) = channel::<Vec<u8>>();
+        let mut s = SshSession {
+            id: "test".into(),
+            profile: ConnectionProfile::default(),
+            screen: TerminalScreen::new(80, 24),
+            status: SessionStatus::Connecting,
+            active_prompt: None,
+            pty_writer: None,
+            pty_master: None,
+            rx_bytes,
+            tx_write,
+            raw_buffer_history: String::new(),
+            session_kh_path: None,
+            session_kh_seed_len: 0,
+            user_known_hosts_path: PathBuf::new(),
+            pending_save_known_host: false,
+        };
+
+        tx_to_gui
+            .send(b"The authenticity of host 'h' can't be established.\nED25519 key fingerprint is SHA256:abc.\nAre you sure you want to continue connecting (yes/no/[fingerprint])? ".to_vec())
+            .unwrap();
+        s.update();
+        assert!(matches!(s.active_prompt, Some(PromptType::HostFingerprint { .. })));
+
+        s.answer_fingerprint(true, false);
+        assert_eq!(rx_from_gui.recv().unwrap(), b"yes\n");
+        assert!(s.active_prompt.is_none());
+
+        tx_to_gui
+            .send(b"Warning: Permanently added 'h' (ED25519) to the list of known hosts.\nu@h's password: ".to_vec())
+            .unwrap();
+        s.update();
+        assert!(matches!(s.active_prompt, Some(PromptType::Password { .. })));
+    }
+
+    #[test]
+    fn accept_once_never_persists_to_user_known_hosts() {
+        let dir = std::env::temp_dir().join(format!("ferro_once_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let real_kh = dir.join("known_hosts");
+        fs::write(&real_kh, "existing ssh-ed25519 AAAA\n").unwrap();
+        let temp_kh = dir.join("ephemeral_kh");
+        fs::write(&temp_kh, "existing ssh-ed25519 AAAA\n").unwrap();
+        let seed_len = fs::read(&temp_kh).unwrap().len();
+
+        let (_tx_in, rx_bytes) = channel();
+        let (tx_write, _rx_out) = channel();
+        let mut s = SshSession {
+            id: "once".into(),
+            profile: ConnectionProfile::default(),
+            screen: TerminalScreen::new(80, 24),
+            status: SessionStatus::Connecting,
+            active_prompt: None,
+            pty_writer: None,
+            pty_master: None,
+            rx_bytes,
+            tx_write,
+            raw_buffer_history: String::new(),
+            session_kh_path: Some(temp_kh.clone()),
+            session_kh_seed_len: seed_len,
+            user_known_hosts_path: real_kh.clone(),
+            pending_save_known_host: false,
+        };
+
+        s.answer_fingerprint(false, true);
+        // Simulate OpenSSH writing accepted key to the ephemeral known_hosts file.
+        let mut buf = fs::read(&temp_kh).unwrap();
+        buf.extend_from_slice(b"temp.example ssh-ed25519 BBBB\n");
+        fs::write(&temp_kh, &buf).unwrap();
+        s.update();
+        drop(s);
+
+        let persisted = fs::read_to_string(&real_kh).unwrap();
+        assert!(!persisted.contains("temp.example"));
+        assert!(!temp_kh.exists());
+
+        // Now verify "Accept & Save" DOES persist into user_known_hosts_path.
+        fs::write(&temp_kh, "existing ssh-ed25519 AAAA\n").unwrap();
+        let (_tx2, rx2) = channel();
+        let (tx_w2, _rx_w2) = channel();
+        let mut s2 = SshSession {
+            id: "save".into(),
+            profile: ConnectionProfile::default(),
+            screen: TerminalScreen::new(80, 24),
+            status: SessionStatus::Connecting,
+            active_prompt: None,
+            pty_writer: None,
+            pty_master: None,
+            rx_bytes: rx2,
+            tx_write: tx_w2,
+            raw_buffer_history: String::new(),
+            session_kh_path: Some(temp_kh.clone()),
+            session_kh_seed_len: seed_len,
+            user_known_hosts_path: real_kh.clone(),
+            pending_save_known_host: false,
+        };
+        s2.answer_fingerprint(true, false);
+        let mut buf2 = fs::read(&temp_kh).unwrap();
+        buf2.extend_from_slice(b"saved.example ssh-ed25519 CCCC\n");
+        fs::write(&temp_kh, &buf2).unwrap();
+        s2.update();
+        drop(s2);
+
+        let persisted2 = fs::read_to_string(&real_kh).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(persisted2.contains("saved.example ssh-ed25519 CCCC"));
+    }
+}
+
+impl Drop for SshSession {
+    fn drop(&mut self) {
+        self.sync_accepted_known_host();
+        if let Some(ref temp_path) = self.session_kh_path {
+            let _ = fs::remove_file(temp_path);
+        }
+    }
 }
