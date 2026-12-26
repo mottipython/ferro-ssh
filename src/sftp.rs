@@ -1,4 +1,5 @@
 use crate::security::shell_quote;
+use crate::session::SshSession;
 use std::path::Path;
 use std::process::Command;
 
@@ -32,6 +33,12 @@ impl SftpBrowser {
             status_message: None,
             is_loading: false,
         }
+    }
+
+    /// Whether this browser shows the session's server, not the one of another tab.
+    pub fn belongs_to(&self, session: &SshSession) -> bool {
+        let p = &session.profile;
+        self.host == p.host && self.port == p.port && self.username == p.username
     }
 
     /// Refresh file list in `current_path` using ssh with safe vector arguments

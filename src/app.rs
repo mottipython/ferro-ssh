@@ -671,7 +671,7 @@ impl FerroSshApp {
 
         let session = &self.sessions[self.active_session_idx];
 
-        if self.sftp_browser.is_none() {
+        if !self.sftp_browser.as_ref().is_some_and(|b| b.belongs_to(session)) {
             let mut browser = SftpBrowser::new(
                 session.profile.host.clone(),
                 session.profile.port,
