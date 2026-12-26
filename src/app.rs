@@ -678,7 +678,7 @@ impl FerroSshApp {
                 session.profile.username.clone(),
                 session.known_hosts_path(),
             );
-            let _ = browser.refresh_directory();
+            browser.refresh();
             self.sftp_browser = Some(browser);
         }
 
@@ -688,18 +688,23 @@ impl FerroSshApp {
                 ui.text_edit_singleline(&mut browser.current_path);
 
                 if ui.button("🔄 Refresh").clicked() {
-                    let _ = browser.refresh_directory();
+                    browser.refresh();
                 }
 
                 if ui.button("⬆ Upload File...").clicked() {
                     if let Some(file) = rfd::FileDialog::new().pick_file() {
                         if let Some(name) = file.file_name().and_then(|n| n.to_str()) {
-                            let _ = browser.upload_file(&file, name);
-                            let _ = browser.refresh_directory();
+                            let sent = browser.upload_file(&file, name);
+                            browser.refresh();
+                            browser.report(&format!("Upload of {name}"), sent);
                         }
                     }
                 }
             });
+
+            if let Some(message) = &browser.status_message {
+                ui.label(message);
+            }
 
             ui.separator();
 
@@ -754,7 +759,8 @@ impl FerroSshApp {
                         }
                         if let Some(file_name) = download_target {
                             if let Some(dest) = rfd::FileDialog::new().set_file_name(&file_name).save_file() {
-                                let _ = browser.download_file(&file_name, &dest);
+                                let got = browser.download_file(&file_name, &dest);
+                                browser.report(&format!("Download of {file_name}"), got);
                             }
                         }
                     });

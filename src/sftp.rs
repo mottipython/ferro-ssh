@@ -72,6 +72,23 @@ impl SftpBrowser {
         Ok(())
     }
 
+    /// Lists the directory again. If that fails the old list goes, as it may be another directory's.
+    pub fn refresh(&mut self) {
+        if let Err(e) = self.refresh_directory() {
+            self.is_loading = false;
+            self.entries.clear();
+            self.status_message = Some(e.trim().to_string());
+        }
+    }
+
+    /// Shows how a transfer ended.
+    pub fn report(&mut self, what: &str, result: Result<(), String>) {
+        self.status_message = Some(match result {
+            Ok(()) => format!("{what} finished"),
+            Err(e) => format!("{what} failed: {}", e.trim()),
+        });
+    }
+
     pub fn navigate(&mut self, folder: &str) {
         if folder == ".." {
             let parent = Path::new(&self.current_path)
@@ -84,7 +101,7 @@ impl SftpBrowser {
         } else {
             self.current_path = format!("{}/{}", self.current_path.trim_end_matches('/'), folder);
         }
-        let _ = self.refresh_directory();
+        self.refresh();
     }
 
     fn known_hosts_option(&self) -> Vec<String> {
@@ -388,6 +405,21 @@ lrwxrwxrwx 1 u g 5 Oct 23 12:00 linkdir -> dir
         assert!(!find("a").is_dir);
         assert!(find("dir").is_dir);
         assert!(find("linkdir").is_dir);
+    }
+
+    #[test]
+    fn a_failed_transfer_or_listing_is_shown() {
+        // Port 1 on this computer refuses at once.
+        let mut b = SftpBrowser::new("127.0.0.1".into(), 1, "nobody".into(), None);
+        b.entries = parse_ls_output("-rw-r--r-- 1 u g 5 Oct 23 12:00 old.txt");
+        assert_eq!(b.entries.len(), 1);
+        let got = b.download_file("old.txt", Path::new("/nonexistent/old.txt"));
+        b.report("Download of old.txt", got);
+        let message = b.status_message.clone().unwrap();
+        assert!(message.starts_with("Download of old.txt failed: "), "{message}");
+        b.refresh();
+        assert!(b.entries.is_empty() && !b.is_loading);
+        assert!(b.status_message.unwrap().contains("Failed to list"));
     }
 
     #[test]
