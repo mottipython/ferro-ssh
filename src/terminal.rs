@@ -304,21 +304,13 @@ impl Perform for TerminalScreen {
                         100..=107 => self.current_style.bg = Some(ansi_16_color(code - 100, true)),
                         // 256 / true color sequences
                         38 => {
-                            if let Some(next) = iter.next() {
-                                if next.first() == Some(&5) {
-                                    if let Some(c) = iter.next().and_then(|p| p.first()) {
-                                        self.current_style.fg = xterm_256_color(*c as u8);
-                                    }
-                                }
+                            if let Some(c) = parse_extended_color(&mut iter) {
+                                self.current_style.fg = c;
                             }
                         }
                         48 => {
-                            if let Some(next) = iter.next() {
-                                if next.first() == Some(&5) {
-                                    if let Some(c) = iter.next().and_then(|p| p.first()) {
-                                        self.current_style.bg = Some(xterm_256_color(*c as u8));
-                                    }
-                                }
+                            if let Some(c) = parse_extended_color(&mut iter) {
+                                self.current_style.bg = Some(c);
                             }
                         }
                         _ => {}
@@ -433,6 +425,23 @@ pub fn render_terminal_ui(
     response
 }
 
+fn parse_extended_color<'a>(iter: &mut impl Iterator<Item = &'a [u16]>) -> Option<Color32> {
+    let mode = iter.next()?.first().copied()?;
+    match mode {
+        5 => {
+            let idx = iter.next()?.first().copied()?;
+            Some(xterm_256_color(idx as u8))
+        }
+        2 => {
+            let r = iter.next()?.first().copied()?.min(255) as u8;
+            let g = iter.next()?.first().copied()?.min(255) as u8;
+            let b = iter.next()?.first().copied()?.min(255) as u8;
+            Some(Color32::from_rgb(r, g, b))
+        }
+        _ => None,
+    }
+}
+
 fn ansi_16_color(code: u16, bright: bool) -> Color32 {
     match (code, bright) {
         (0, false) => Color32::from_rgb(0, 0, 0),         // Black
@@ -467,5 +476,20 @@ fn xterm_256_color(code: u8) -> Color32 {
     } else {
         let gray = 8 + (code - 232) * 10;
         Color32::from_rgb(gray, gray, gray)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truecolor_sgr_sequences_set_fg_and_bg() {
+        let mut screen = TerminalScreen::new(20, 5);
+        screen.process_bytes(b"\x1b[38;2;12;34;56m\x1b[48;2;255;128;64mA");
+        let cell = screen.grid[0][0];
+        assert_eq!(cell.c, 'A');
+        assert_eq!(cell.style.fg, Color32::from_rgb(12, 34, 56));
+        assert_eq!(cell.style.bg, Some(Color32::from_rgb(255, 128, 64)));
     }
 }
