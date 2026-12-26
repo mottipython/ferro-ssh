@@ -200,6 +200,10 @@ impl SshSession {
         })
     }
 
+    pub fn known_hosts_path(&self) -> Option<PathBuf> {
+        self.session_kh_path.clone()
+    }
+
     fn sync_accepted_known_host(&mut self) {
         if !self.pending_save_known_host {
             return;

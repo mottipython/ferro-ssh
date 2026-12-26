@@ -676,6 +676,7 @@ impl FerroSshApp {
                 session.profile.host.clone(),
                 session.profile.port,
                 session.profile.username.clone(),
+                session.known_hosts_path(),
             );
             let _ = browser.refresh_directory();
             self.sftp_browser = Some(browser);

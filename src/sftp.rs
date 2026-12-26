@@ -1,7 +1,7 @@
 use crate::security::shell_quote;
 use crate::session::SshSession;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,6 +17,8 @@ pub struct SftpBrowser {
     pub host: String,
     pub port: u16,
     pub username: String,
+    /// The session's own list, which also holds a host key accepted only once.
+    pub known_hosts: Option<PathBuf>,
     pub current_path: String,
     pub entries: Vec<RemoteFileEntry>,
     pub status_message: Option<String>,
@@ -24,11 +26,12 @@ pub struct SftpBrowser {
 }
 
 impl SftpBrowser {
-    pub fn new(host: String, port: u16, username: String) -> Self {
+    pub fn new(host: String, port: u16, username: String, known_hosts: Option<PathBuf>) -> Self {
         Self {
             host,
             port,
             username,
+            known_hosts,
             current_path: "/home".to_string(),
             entries: Vec::new(),
             status_message: None,
@@ -39,7 +42,7 @@ impl SftpBrowser {
     /// Whether this browser shows the session's server, not the one of another tab.
     pub fn belongs_to(&self, session: &SshSession) -> bool {
         let p = &session.profile;
-        self.host == p.host && self.port == p.port && self.username == p.username
+        self.host == p.host && self.port == p.port && self.username == p.username && self.known_hosts == session.known_hosts_path()
     }
 
     /// Refresh file list in `current_path` using ssh with safe vector arguments
@@ -47,6 +50,7 @@ impl SftpBrowser {
         self.is_loading = true;
 
         let mut cmd = Command::new("ssh");
+        cmd.args(self.known_hosts_option());
         cmd.arg("-p").arg(self.port.to_string());
         cmd.arg("--");
         cmd.arg(format!("{}@{}", self.username, self.host));
@@ -83,6 +87,13 @@ impl SftpBrowser {
         let _ = self.refresh_directory();
     }
 
+    fn known_hosts_option(&self) -> Vec<String> {
+        match &self.known_hosts {
+            Some(path) => vec!["-o".into(), format!("UserKnownHostsFile={}", path.display())],
+            None => Vec::new(),
+        }
+    }
+
     fn run_sftp_batch(&self, batch_line: &str) -> Result<(), String> {
         let host = self
             .host
@@ -92,6 +103,7 @@ impl SftpBrowser {
         let mut child = Command::new("sftp")
             .arg("-b")
             .arg("-")
+            .args(self.known_hosts_option())
             .arg("-P")
             .arg(self.port.to_string())
             .arg("--")
@@ -132,6 +144,7 @@ impl SftpBrowser {
     }
 }
 
+/// Inside quotes sftp takes `*`, `?` and `[` as they are; escaping them changes the name.
 fn sftp_batch_quote(path: &str) -> Result<String, String> {
     if path.contains(['\r', '\n', '\0']) {
         return Err("Invalid control character in file path".to_string());
@@ -144,7 +157,7 @@ fn sftp_batch_quote(path: &str) -> Result<String, String> {
     let mut out = String::with_capacity(normalized.len() + 2);
     out.push('"');
     for ch in normalized.chars() {
-        if matches!(ch, '\\' | '"' | '*' | '?' | '[') {
+        if matches!(ch, '\\' | '"') {
             out.push('\\');
         }
         out.push(ch);
@@ -381,7 +394,7 @@ lrwxrwxrwx 1 u g 5 Oct 23 12:00 linkdir -> dir
     fn sftp_batch_quoting_protects_metacharacters_and_rejects_newlines() {
         let cmd = build_sftp_transfer_command("get", "/home/$(touch /tmp/pwn)*\"?.txt", "/tmp/out.txt")
             .unwrap();
-        assert_eq!(cmd, "get \"/home/$(touch /tmp/pwn)\\*\\\"\\?.txt\" \"/tmp/out.txt\"\n");
+        assert_eq!(cmd, "get \"/home/$(touch /tmp/pwn)*\\\"?.txt\" \"/tmp/out.txt\"\n");
         assert!(build_sftp_transfer_command("get", "/home/a\n!id", "/tmp/b").is_err());
     }
 }
