@@ -1,7 +1,8 @@
 use crate::security::shell_quote;
 use crate::session::SshSession;
+use std::io::Write;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteFileEntry {
@@ -82,18 +83,33 @@ impl SftpBrowser {
         let _ = self.refresh_directory();
     }
 
-    /// Download remote file to local destination using scp
-    pub fn download_file(&self, remote_file: &str, local_dest: &Path) -> Result<(), String> {
-        let full_remote = format!("{}/{}", self.current_path.trim_end_matches('/'), remote_file);
-        let remote_spec = scp_remote_target(&self.username, &self.host, &full_remote);
+    fn run_sftp_batch(&self, batch_line: &str) -> Result<(), String> {
+        let host = self
+            .host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(&self.host);
+        let mut child = Command::new("sftp")
+            .arg("-b")
+            .arg("-")
+            .arg("-P")
+            .arg(self.port.to_string())
+            .arg("--")
+            .arg(format!("{}@{}", self.username, host))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Failed to run sftp: {}", e))?;
 
-        let mut cmd = Command::new("scp");
-        cmd.arg("-P").arg(self.port.to_string());
-        cmd.arg("--");
-        cmd.arg(remote_spec);
-        cmd.arg(local_dest.to_string_lossy().to_string());
-
-        let output = cmd.output().map_err(|e| format!("Failed to run scp: {}", e))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(batch_line.as_bytes())
+                .map_err(|e| format!("Failed to write sftp batch command: {}", e))?;
+        }
+        let output = child
+            .wait_with_output()
+            .map_err(|e| format!("Failed to wait for sftp: {}", e))?;
         if output.status.success() {
             Ok(())
         } else {
@@ -101,33 +117,44 @@ impl SftpBrowser {
         }
     }
 
-    /// Upload local file to remote destination using scp
+    /// Download remote file to local destination via SFTP protocol (no remote shell)
+    pub fn download_file(&self, remote_file: &str, local_dest: &Path) -> Result<(), String> {
+        let full_remote = format!("{}/{}", self.current_path.trim_end_matches('/'), remote_file);
+        let batch = build_sftp_transfer_command("get", &full_remote, &local_dest.to_string_lossy())?;
+        self.run_sftp_batch(&batch)
+    }
+
+    /// Upload local file to remote destination via SFTP protocol (no remote shell)
     pub fn upload_file(&self, local_src: &Path, remote_dest_name: &str) -> Result<(), String> {
         let full_remote = format!("{}/{}", self.current_path.trim_end_matches('/'), remote_dest_name);
-        let remote_spec = scp_remote_target(&self.username, &self.host, &full_remote);
-
-        let mut cmd = Command::new("scp");
-        cmd.arg("-P").arg(self.port.to_string());
-        cmd.arg("--");
-        cmd.arg(local_src.to_string_lossy().to_string());
-        cmd.arg(remote_spec);
-
-        let output = cmd.output().map_err(|e| format!("Failed to run scp: {}", e))?;
-        if output.status.success() {
-            Ok(())
-        } else {
-            Err(String::from_utf8_lossy(&output.stderr).to_string())
-        }
+        let batch = build_sftp_transfer_command("put", &local_src.to_string_lossy(), &full_remote)?;
+        self.run_sftp_batch(&batch)
     }
 }
 
-fn scp_remote_target(username: &str, host: &str, remote_path: &str) -> String {
-    let host_part = if host.contains(':') && !host.starts_with('[') {
-        format!("[{}]", host)
+fn sftp_batch_quote(path: &str) -> Result<String, String> {
+    if path.contains(['\r', '\n', '\0']) {
+        return Err("Invalid control character in file path".to_string());
+    }
+    let normalized = if path.starts_with('-') {
+        format!("./{}", path)
     } else {
-        host.to_string()
+        path.to_string()
     };
-    format!("{}@{}:{}", username, host_part, remote_path)
+    let mut out = String::with_capacity(normalized.len() + 2);
+    out.push('"');
+    for ch in normalized.chars() {
+        if matches!(ch, '\\' | '"' | '*' | '?' | '[') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+    Ok(out)
+}
+
+fn build_sftp_transfer_command(op: &str, src: &str, dst: &str) -> Result<String, String> {
+    Ok(format!("{} {} {}\n", op, sftp_batch_quote(src)?, sftp_batch_quote(dst)?))
 }
 
 fn is_month_abbrev(s: &str) -> bool {
@@ -351,9 +378,10 @@ lrwxrwxrwx 1 u g 5 Oct 23 12:00 linkdir -> dir
     }
 
     #[test]
-    fn scp_remote_target_brackets_ipv6() {
-        assert_eq!(scp_remote_target("u", "::1", "/tmp/a"), "u@[::1]:/tmp/a");
-        assert_eq!(scp_remote_target("u", "[::1]", "/tmp/a"), "u@[::1]:/tmp/a");
-        assert_eq!(scp_remote_target("u", "127.0.0.1", "/tmp/a"), "u@127.0.0.1:/tmp/a");
+    fn sftp_batch_quoting_protects_metacharacters_and_rejects_newlines() {
+        let cmd = build_sftp_transfer_command("get", "/home/$(touch /tmp/pwn)*\"?.txt", "/tmp/out.txt")
+            .unwrap();
+        assert_eq!(cmd, "get \"/home/$(touch /tmp/pwn)\\*\\\"\\?.txt\" \"/tmp/out.txt\"\n");
+        assert!(build_sftp_transfer_command("get", "/home/a\n!id", "/tmp/b").is_err());
     }
 }
